@@ -556,62 +556,89 @@ const convertAdapterSchemaToParseSchema = ({ ...schema }) => {
   return schema;
 };
 
+// The class getters of `SchemaData` depend only on the schemas, so they are
+// defined once per list of schemas on a shared prototype, instead of once per
+// instance. Each instance keeps its own `__data` and `__protectedFields`, so
+// the lazily built class data is never shared between instances.
+let schemaDataPrototypeCache = { allSchemas: null, prototype: null };
+
+const getSchemaDataPrototype = (allSchemas: Array<Schema>) => {
+  const cached = schemaDataPrototypeCache.allSchemas;
+  if (
+    cached &&
+    cached.length === allSchemas.length &&
+    cached.every((schema, i) => schema === allSchemas[i])
+  ) {
+    return schemaDataPrototypeCache.prototype;
+  }
+  const prototype = Object.create(SchemaData.prototype);
+  allSchemas.forEach(schema => {
+    if (volatileClasses.includes(schema.className)) {
+      return;
+    }
+    Object.defineProperty(prototype, schema.className, {
+      get() {
+        if (!this.__data[schema.className]) {
+          const data = {};
+          data.fields = injectDefaultSchema(schema).fields;
+          data.classLevelPermissions = structuredClone(schema.classLevelPermissions);
+          data.indexes = schema.indexes;
+
+          const classProtectedFields = this.__protectedFields[schema.className];
+          if (classProtectedFields) {
+            for (const key in classProtectedFields) {
+              const unq = new Set([
+                ...(data.classLevelPermissions.protectedFields[key] || []),
+                ...classProtectedFields[key],
+              ]);
+              data.classLevelPermissions.protectedFields[key] = Array.from(unq);
+            }
+          }
+
+          this.__data[schema.className] = data;
+        }
+        return this.__data[schema.className];
+      },
+    });
+  });
+
+  // Inject the in-memory classes
+  volatileClasses.forEach(className => {
+    Object.defineProperty(prototype, className, {
+      get() {
+        if (!this.__data[className]) {
+          const schema = injectDefaultSchema({
+            className,
+            fields: {},
+            classLevelPermissions: {},
+          });
+          const data = {};
+          data.fields = schema.fields;
+          data.classLevelPermissions = schema.classLevelPermissions;
+          data.indexes = schema.indexes;
+          this.__data[className] = data;
+        }
+        return this.__data[className];
+      },
+    });
+  });
+
+  schemaDataPrototypeCache = { allSchemas: [...allSchemas], prototype };
+  return prototype;
+};
+
 class SchemaData {
   __data: any;
   __protectedFields: any;
   constructor(allSchemas = [], protectedFields = {}) {
-    this.__data = {};
-    this.__protectedFields = protectedFields;
-    allSchemas.forEach(schema => {
-      if (volatileClasses.includes(schema.className)) {
-        return;
-      }
-      Object.defineProperty(this, schema.className, {
-        get: () => {
-          if (!this.__data[schema.className]) {
-            const data = {};
-            data.fields = injectDefaultSchema(schema).fields;
-            data.classLevelPermissions = structuredClone(schema.classLevelPermissions);
-            data.indexes = schema.indexes;
-
-            const classProtectedFields = this.__protectedFields[schema.className];
-            if (classProtectedFields) {
-              for (const key in classProtectedFields) {
-                const unq = new Set([
-                  ...(data.classLevelPermissions.protectedFields[key] || []),
-                  ...classProtectedFields[key],
-                ]);
-                data.classLevelPermissions.protectedFields[key] = Array.from(unq);
-              }
-            }
-
-            this.__data[schema.className] = data;
-          }
-          return this.__data[schema.className];
-        },
-      });
-    });
-
-    // Inject the in-memory classes
-    volatileClasses.forEach(className => {
-      Object.defineProperty(this, className, {
-        get: () => {
-          if (!this.__data[className]) {
-            const schema = injectDefaultSchema({
-              className,
-              fields: {},
-              classLevelPermissions: {},
-            });
-            const data = {};
-            data.fields = schema.fields;
-            data.classLevelPermissions = schema.classLevelPermissions;
-            data.indexes = schema.indexes;
-            this.__data[className] = data;
-          }
-          return this.__data[className];
-        },
-      });
-    });
+    // Returns a new object instead of `this`, because the class getters live on
+    // a prototype shared by all instances built from the same schemas, and the
+    // prototype of `this` cannot be changed without slowing down every lookup.
+    // The returned object is still an instance of `SchemaData`.
+    const schemaData = Object.create(getSchemaDataPrototype(allSchemas));
+    schemaData.__data = {};
+    schemaData.__protectedFields = protectedFields;
+    return schemaData;
   }
 }
 

@@ -1431,6 +1431,151 @@ describe('SchemaController', () => {
       expect(e.message).toBe('Could not add field fieldName');
     }
   });
+
+  describe('schema data', () => {
+    const request = require('../lib/request');
+    const masterKeyHeaders = {
+      'X-Parse-Application-Id': 'test',
+      'X-Parse-Master-Key': 'test',
+      'Content-Type': 'application/json',
+    };
+
+    beforeEach(async () => {
+      await new Parse.Object('TestObject').save({ foo: 'bar' });
+    });
+
+    it('shares the class getters between controllers built from the same schemas', async () => {
+      const schema1 = await config.database.loadSchema();
+      const schema2 = await config.database.loadSchema();
+      expect(schema1).not.toBe(schema2);
+      expect(schema1.schemaData).not.toBe(schema2.schemaData);
+      const prototype = Object.getPrototypeOf(schema1.schemaData);
+      expect(Object.getPrototypeOf(schema2.schemaData)).toBe(prototype);
+      for (const className of ['TestObject', '_PushStatus']) {
+        expect(Object.getOwnPropertyDescriptor(prototype, className)).toEqual(
+          jasmine.objectContaining({ get: jasmine.any(Function) })
+        );
+        expect(Object.prototype.hasOwnProperty.call(schema1.schemaData, className)).toBe(false);
+        expect(Object.prototype.hasOwnProperty.call(schema2.schemaData, className)).toBe(false);
+      }
+
+      const clp1 = schema1.getClassLevelPermissions('TestObject');
+      const clp2 = schema2.getClassLevelPermissions('TestObject');
+      expect(clp1).not.toBe(clp2);
+      expect(clp1).toEqual(clp2);
+      clp1.find['role:Class1'] = true;
+      clp1.protectedFields.temporaryKeys = ['foo'];
+      expect(clp2.find['role:Class1']).toBeUndefined();
+      expect(clp2.protectedFields.temporaryKeys).toBeUndefined();
+
+      const schema3 = await config.database.loadSchema();
+      expect(Object.getPrototypeOf(schema3.schemaData)).toBe(prototype);
+      const clp3 = schema3.getClassLevelPermissions('TestObject');
+      expect(clp3.find['role:Class1']).toBeUndefined();
+      expect(clp3.protectedFields.temporaryKeys).toBeUndefined();
+    });
+
+    it('sees a field added through the schema API', async () => {
+      const before = await config.database.loadSchema();
+      expect(before.getExpectedType('TestObject', 'newField')).toBeUndefined();
+      await request({
+        method: 'PUT',
+        url: 'http://localhost:8378/1/schemas/TestObject',
+        headers: masterKeyHeaders,
+        body: { fields: { newField: { type: 'String' } } },
+      });
+      const after = await config.database.loadSchema();
+      expect(after.getExpectedType('TestObject', 'newField')).toEqual({ type: 'String' });
+      expect(after.getExpectedType('TestObject', 'foo')).toEqual({ type: 'String' });
+    });
+
+    it('sees a class added and deleted through the schema API', async () => {
+      await request({
+        method: 'POST',
+        url: 'http://localhost:8378/1/schemas/Class1',
+        headers: masterKeyHeaders,
+        body: { className: 'Class1', fields: { field1: { type: 'Number' } } },
+      });
+      let schema = await config.database.loadSchema();
+      expect(schema.schemaData.Class1).toBeDefined();
+      expect(schema.getExpectedType('Class1', 'field1')).toEqual({ type: 'Number' });
+      expect(schema.schemaData.TestObject).toBeDefined();
+
+      await request({
+        method: 'DELETE',
+        url: 'http://localhost:8378/1/schemas/Class1',
+        headers: masterKeyHeaders,
+      });
+      schema = await config.database.loadSchema();
+      expect(schema.schemaData.Class1).toBeUndefined();
+      expect(schema.getExpectedType('Class1', 'field1')).toBeUndefined();
+      expect(await schema.hasClass('Class1')).toBe(false);
+      expect(schema.schemaData.TestObject).toBeDefined();
+    });
+
+    it('sees class-level permissions changed with setPermissions', async () => {
+      const before = await config.database.loadSchema();
+      expect(before.getClassLevelPermissions('TestObject').find).toEqual({ '*': true });
+      await before.setPermissions('TestObject', {
+        find: { 'role:Class1': true },
+        get: { '*': true },
+      });
+      const after = await config.database.loadSchema();
+      expect(after.getClassLevelPermissions('TestObject').find).toEqual({ 'role:Class1': true });
+      expect(after.getClassLevelPermissions('TestObject').get).toEqual({ '*': true });
+    });
+
+    it('resolves the volatile classes', async () => {
+      const schema1 = await config.database.loadSchema();
+      const schema2 = await config.database.loadSchema();
+      for (const className of [
+        '_JobStatus',
+        '_PushStatus',
+        '_Hooks',
+        '_GlobalConfig',
+        '_GraphQLConfig',
+        '_JobSchedule',
+        '_Audience',
+        '_Idempotency',
+      ]) {
+        const data = schema1.schemaData[className];
+        expect(data).toBeDefined();
+        expect(data.fields.objectId).toEqual({ type: 'String' });
+        expect(schema1.schemaData[className]).toBe(data);
+        expect(schema2.schemaData[className]).not.toBe(data);
+        expect(schema2.schemaData[className]).toEqual(data);
+        expect(await schema1.hasClass(className)).toBe(true);
+      }
+      expect(schema1.getExpectedType('_PushStatus', 'status')).toEqual({ type: 'String' });
+    });
+
+    it('applies the configured protected fields per controller', async () => {
+      await reconfigureServer({ protectedFields: { TestObject: { '*': ['foo'] } } });
+      config = Config.get('test');
+      await new Parse.Object('TestObject').save({ foo: 'bar' });
+      const schema1 = await config.database.loadSchema();
+      expect(schema1.getClassLevelPermissions('TestObject').protectedFields['*']).toEqual(['foo']);
+
+      const schema2 = await config.database.loadSchema();
+      schema2.protectedFields = { TestObject: { '*': ['bar'] } };
+      await schema2.reloadData();
+      expect(schema2.getClassLevelPermissions('TestObject').protectedFields['*']).toEqual(['bar']);
+      expect(schema1.getClassLevelPermissions('TestObject').protectedFields['*']).toEqual(['foo']);
+
+      const schema3 = await config.database.loadSchema();
+      expect(schema3.getClassLevelPermissions('TestObject').protectedFields['*']).toEqual(['foo']);
+    });
+
+    it('answers hasClass and getExpectedType', async () => {
+      const schema = await config.database.loadSchema();
+      expect(await schema.hasClass('TestObject')).toBe(true);
+      expect(await schema.hasClass('Class1')).toBe(false);
+      expect(schema.getExpectedType('TestObject', 'foo')).toEqual({ type: 'String' });
+      expect(schema.getExpectedType('TestObject', 'objectId')).toEqual({ type: 'String' });
+      expect(schema.getExpectedType('TestObject', 'missing')).toBeUndefined();
+      expect(schema.getExpectedType('Class1', 'foo')).toBeUndefined();
+    });
+  });
 });
 
 describe('Class Level Permissions for requiredAuth', () => {

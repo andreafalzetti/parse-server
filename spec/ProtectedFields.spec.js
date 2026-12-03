@@ -1699,6 +1699,89 @@ describe('ProtectedFields', function () {
       expect(object.get('owner')).toBe(undefined);
       done();
     });
+
+    it('should return the pointer field in a later query without keys', async () => {
+      await updateCLP({
+        get: { '*': true },
+        find: { '*': true },
+        protectedFields: {
+          '*': ['field', 'test'],
+          'userField:owner': ['test'],
+        },
+      });
+
+      // The pointer field is projected only to apply the protected fields
+      const { data: projected } = await request({
+        url: `${Parse.serverURL}/classes/${className}/${obj.id}`,
+        qs: { keys: 'field' },
+        headers,
+      });
+      expect(projected.field).toBe('field');
+      expect(projected.owner).toBeUndefined();
+
+      const { data: object } = await request({
+        url: `${Parse.serverURL}/classes/${className}/${obj.id}`,
+        headers,
+      });
+      expect(object.field).toBe('field');
+      expect(object.test).toBeUndefined();
+      expect(object.owner).toEqual(jasmine.objectContaining({ objectId: user1.id }));
+    });
+
+    it('should return the pointer field to another client after a query with keys', async () => {
+      await updateCLP({
+        get: { '*': true },
+        find: { '*': true },
+        protectedFields: {
+          '*': ['test'],
+          'userField:owner': ['test'],
+        },
+      });
+
+      await request({
+        url: `${Parse.serverURL}/classes/${className}`,
+        qs: { keys: 'field' },
+        headers,
+      });
+
+      const { data } = await request({
+        url: `${Parse.serverURL}/classes/${className}`,
+        headers: {
+          'X-Parse-Application-Id': Parse.applicationId,
+          'X-Parse-Rest-API-Key': 'rest',
+        },
+      });
+      expect(data.results.length).toBe(1);
+      expect(data.results[0].field).toBe('field');
+      expect(data.results[0].owner).toEqual(jasmine.objectContaining({ objectId: user1.id }));
+    });
+
+    it('should return the pointer field to the master key after a query with keys', async () => {
+      await updateCLP({
+        get: { '*': true },
+        find: { '*': true },
+        protectedFields: {
+          '*': ['test'],
+          'userField:owner': ['test'],
+        },
+      });
+
+      await request({
+        url: `${Parse.serverURL}/classes/${className}`,
+        qs: { keys: 'field' },
+        headers,
+      });
+
+      const { data } = await request({
+        url: `${Parse.serverURL}/classes/${className}`,
+        headers: {
+          'X-Parse-Application-Id': Parse.applicationId,
+          'X-Parse-Master-Key': Parse.masterKey,
+        },
+      });
+      expect(data.results.length).toBe(1);
+      expect(data.results[0].owner).toEqual(jasmine.objectContaining({ objectId: user1.id }));
+    });
   });
 
   describe('query on protected fields via logical operators', function () {
